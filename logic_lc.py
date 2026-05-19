@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 # 1. Initialize environment and model
 load_dotenv()
 
-llm = ChatGoogleGenerativeAI(model="gemini-flash-latest", api_key=os.getenv("GOOGLE_API_KEY"), temperature=0)
+llm = ChatGoogleGenerativeAI(model="gemini-flash-latest", api_key=os.getenv("GEMINI_API_KEY"), temperature=0)
 
 def load_kb_context(question, kb_path="kb.pl"):
     """RAG Step: Extracts relevant facts and rules from kb.pl."""
