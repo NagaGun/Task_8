@@ -5,90 +5,72 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.output_parsers import StrOutputParser
 from dotenv import load_dotenv
 
-# 1. Load environment variables from .env file
+# 1. Initialize environment and model
 load_dotenv()
 
-# 2. Setup API Key (Now read from environment variable)
-os.environ["GOOGLE_API_KEY"] = os.getenv("GEMINI_API_KEY")
+llm = ChatGoogleGenerativeAI(model="gemini-flash-latest", api_key=os.getenv("GOOGLE_API_KEY"), temperature=0)
 
-def load_kb_context(kb_path="kb.pl"):
-    """
-    Simple RAG step: Reads the schema/rules from the Knowledge Base so the LLM knows what predicates are available.
-    """
+def load_kb_context(question, kb_path="kb.pl"):
+    """RAG Step: Extracts relevant facts and rules from kb.pl."""
     try:
         with open(kb_path, "r") as f:
-            lines = f.readlines()
-        structural_context = [line.strip() for line in lines if line.strip() and not line.startswith("rating") and not line.startswith("appears_in")]
-        return "\n".join(structural_context)
+            lines = [line.strip() for line in f if line.strip()]
+        rules = [l for l in lines if l.startswith("character") or ":-" in l or l.startswith("%")]
+        keywords = ["iron_man", "batman", "wonder_woman", "captain_america", "black_widow", 
+                    "assemble", "crisis", "civil", "league", "collide"]
+        relevant_facts = [l for l in lines if any(kw in l.lower() for kw in keywords if kw in question.lower())]
+        return "\n".join(rules + ["\n% --- Retrieved Facts ---"] + list(set(relevant_facts)))
     except FileNotFoundError:
         return "Knowledge base file not found."
 
-def run_prolog_query(prolog_query, kb_path="kb.pl"):
-    """
-    Symbolic Reasoner: Executes the generated Prolog query.
-    """
+def run_prolog_with_trace(prolog_query, kb_path="kb.pl"):
+    """Symbolic Reasoner: Evaluates standard Prolog true/false outcome."""
     command = [
         "swipl", "-q", "-s", kb_path, 
-        "-g", f"{prolog_query}, halt."
+        "-g", f"({prolog_query} -> writeln('true') ; writeln('false')), halt."
     ]
     result = subprocess.run(command, capture_output=True, text=True)
     return result.stdout.strip()
 
-def logic_lm_langchain(question):
-    # Fetch background context from your KB (RAG Context)
-    kb_schema = load_kb_context("kb.pl")
+def logic_lm_with_trace(question):
+    kb_schema = load_kb_context(question, "kb.pl")
 
-    # 2. Define the Problem Formulator Prompt (Instruction for Logic-LM)
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", """You are the 'Problem Formulator' inside a Logic-LM framework. 
-Your job is to translate a natural language question into a single executable Prolog query.
-
-Here is the structure/rules of the Knowledge Base you are querying:
-{kb_schema}
-
-Guidelines:
-- Return ONLY the exact Prolog query string, ending with ', writeln(X)'.
-- Do not include markdown formatting, backticks, or explanations.
-- Use variable 'X' to represent the target answer.
-- Example: If asked "Who is the top hero?", output: top_hero(X), writeln(X)"""),
-        ("user", "{question}")
+    # 2. Formulate query
+    formulator_prompt = ChatPromptTemplate.from_messages([
+        ("system", """Translate the question into a single raw Prolog predicate query.
+            Knowledge Base structure:
+            {kb_schema}
+            Return ONLY the predicate name and terms. No markdown, no variables like X.
+            Example: "Is Wonder Woman the top hero?" -> top_hero(wonder_woman)"""),
+            ("user", "{question}")
     ])
+    generated_query = (formulator_prompt | llm | StrOutputParser()).invoke({
+        "question": question, "kb_schema": kb_schema
+    }).replace("`", "").strip()
 
-    # 3. Initialize LLM and Chain
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
-    
-    # Constructing the LangChain Expression Language (LCEL) chain
-    formulator_chain = prompt | llm | StrOutputParser()
+    # 3. Evaluate truth value
+    boolean_result = run_prolog_with_trace(generated_query)
 
-    print(f"\n--- Processing Question: '{question}' ---")
+    # 4. Generate streamlined inference trace
+    trace_prompt = ChatPromptTemplate.from_messages([
+        ("system", """Output a highly concise Query, True/False Result, and a short numbered Logical Inference Trace (max 3 points) demonstrating fact deduction.
+        Format:
+        Query: [query]
+        Result: [result]
+
+        Logical Inference Trace:
+        1. [retrieved facts]
+        2. [deduction]
+        3. [rule verification]
+        Conclusion: [Verified True / Proven False]"""),
+                ("user", """Question: {question}\nQuery: {query}\nResult: {result}\nKB Context:\n{kb_schema}""")
+            ])
     
-    # 4. Generate the query via LLM
-    generated_query = formulator_chain.invoke({
-        "question": question,
-        "kb_schema": kb_schema
+    return (trace_prompt | llm | StrOutputParser()).invoke({
+        "question": question, "query": generated_query, "result": boolean_result, "kb_schema": kb_schema
     })
-    
-    # Clean up any potential markdown backticks the LLM might have hallucinated
-    generated_query = generated_query.replace("`", "").strip()
-    print(f"[LLM Formulator Generated Query]: {generated_query}")
 
-    # 5. Run it through the Symbolic Reasoner
-    raw_result = run_prolog_query(generated_query)
-    
-    # 6. Result Interpretation
-    answer = raw_result if raw_result else "None found"
-    return f"Result: {answer}"
-
-# Execution block to test your code
 if __name__ == "__main__":
-    # Test Question 1 (Should output: iron_man)
-    q1 = "Which superhero appears in both Avengers Assemble and the Multiverse Crisis?"
-    print(logic_lm_langchain(q1))
-    
-    # Test Question 2 (Should output: wonder_woman)
-    q2 = "Who has achieved the highest average rating across their appearances?"
-    print(logic_lm_langchain(q2))
-    
-    # Test Question 3 (Should generate a custom query finding heroes in conflict movies)
-    q3 = "Which characters are involved in the crisis or civil war conflict storylines?"
-    print(logic_lm_langchain(q3))
+    print(logic_lm_with_trace("Is Wonder Woman the top hero based on ratings?"))
+    print("\n" + "-"*50 + "\n")
+    print(logic_lm_with_trace("Does Captain America appear in the movie Multiverse Crisis?"))
